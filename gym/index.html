@@ -302,8 +302,11 @@ function writeDoc(path, data) {
   return p;
 }
 let activeTimer = null;
+const TAB = uid();
+let localRev = 0;
 function saveActive(now) {
   dirty = true;
+  if (active) { active.rev = Math.max(Date.now(), localRev + 1); active.writer = TAB; localRev = active.rev; }
   clearTimeout(activeTimer);
   const go = () => writeDoc("config/active", active ? clone(active) : null).then(() => { dirty = false; });
   if (now) return go();
@@ -552,7 +555,7 @@ function workoutView() {
     h("span", { class: "muted small" }, "Editar")));
 
   active.exercises.forEach((ex, i) => {
-    if (i === active.current) { out.push(exerciseCard(ex)); return; }
+    if (i === active.current) { out.push(exerciseCard(ex, i)); return; }
     out.push(h("button", { class: "exrow", onclick: () => { active.current = i; saveActive(); render(); } },
       h("span", { class: "ex-ic", svg: svgIcon(exDef(ex).d) }),
       h("div", { class: "t" }, h("div", null, ex.name), h("div", { class: "muted small" }, setsLine(ex))),
@@ -594,7 +597,9 @@ function compareCard() {
   return card;
 }
 
-function exerciseCard(ex) {
+function exerciseCard(ex, idx) {
+  // Handlers look the exercise up again when tapped, so they always change the live session.
+  const live = () => (active && active.exercises[idx]) || null;
   const def = exDef(ex);
   const st = exStats(ex.exId);
   const lastSet = ex.sets[ex.sets.length - 1];
@@ -627,7 +632,7 @@ function exerciseCard(ex) {
         h("span", { class: "i" }, String(j + 1)),
         h("span", { class: "w" }, setLabel(s)),
         isPr ? h("span", { class: "pill pr" }, "Récord") : h("span"),
-        h("button", { class: "x", "aria-label": `Borrar set ${j + 1}`, onclick: () => { ex.sets.splice(j, 1); saveActive(); render(); } }, "×")));
+        h("button", { class: "x", "aria-label": `Borrar set ${j + 1}`, onclick: () => { const cur = live(); if (cur) cur.sets.splice(j, 1); saveActive(); render(); } }, "×")));
     });
     card.append(list);
   }
@@ -646,7 +651,7 @@ function exerciseCard(ex) {
   };
   wInput.addEventListener("input", updHint);
   const seg = ex.equip === "mancuerna" ? h("div", { class: "seg", role: "group", "aria-label": "Cómo se cuenta el peso" },
-    ...[["total", "Total"], ["mano", "Por mano"]].map(([k, t]) => h("button", { "aria-pressed": String(mode === k), onclick: e => { mode = k; ex.mode = k; e.currentTarget.parentNode.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget))); updHint(); } }, t))) : null;
+    ...[["total", "Total"], ["mano", "Por mano"]].map(([k, t]) => h("button", { "aria-pressed": String(mode === k), onclick: e => { mode = k; const cur = live(); if (cur) cur.mode = k; e.currentTarget.parentNode.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b === e.currentTarget))); updHint(); } }, t))) : null;
   const wLabel = ex.equip === "barra" ? "Discos (kg, sin barra)" : ex.equip === "mancuerna" ? "Mancuerna (kg)" : "Peso extra (kg)";
   card.append(h("div", { class: "grid2" },
     h("label", { for: "inW" }, wLabel, h("div", { class: "stepper" }, h("button", { class: "iconbtn", "aria-label": "Menos peso", onclick: step(wInput, -1) }, "−"), wInput, h("button", { class: "iconbtn", "aria-label": "Más peso", onclick: step(wInput, 1) }, "+"))),
@@ -665,9 +670,11 @@ function exerciseCard(ex) {
   card.append(h("button", { class: "btn primary big", onclick: () => {
     const w = num(wInput.value) || 0, reps = Math.round(num(rInput.value) || 0);
     if (reps < 1) { hint.textContent = "Anota cuántas reps hiciste (1 o más)."; rInput.focus(); return; }
+    const cur = live();
+    if (!cur) { render(); return; }
     if (!active.weightsStart) active.weightsStart = new Date().toISOString();
-    ex.sets.push({ w, reps, equip: ex.equip, mode: ex.equip === "mancuerna" ? mode : undefined, bar: ex.equip === "barra" ? settings.barWeight : undefined, t: new Date().toISOString() });
-    delete ex.draftW;
+    cur.sets.push({ w, reps, equip: cur.equip, mode: cur.equip === "mancuerna" ? mode : undefined, bar: cur.equip === "barra" ? settings.barWeight : undefined, t: new Date().toISOString() });
+    delete cur.draftW;
     saveActive(); render();
   } }, `Agregar set ${ex.sets.length + 1}`));
   return card;
@@ -858,11 +865,19 @@ writeDoc = function (path, data) {
     loaded.sessions = true; if (view === "home") maybeRender();
   }, err => { clearTimeout(slow); loaded.sessions = true; maybeRender(); showError(err); });
   db.doc("config/active").onSnapshot(snap => {
-    if (dirty || snap.metadata.hasPendingWrites) return;
     const first = !loaded.active;
-    active = snap.exists ? clone(snap.data()) : null;
+    const d = snap.exists ? snap.data() : null;
+    if (!first) {
+      // Ignore echoes of this tab's own writes and any copy older than what this tab already has;
+      // replacing `active` with an older copy is what made added sets disappear.
+      if (dirty || snap.metadata.hasPendingWrites) return;
+      if (d && (d.writer === TAB || (d.rev || 0) <= localRev)) return;
+      if (!d && active) return;
+    }
+    active = d ? clone(d) : null;
+    if (active) localRev = Math.max(localRev, active.rev || 0);
     loaded.active = true;
-    if (first) maybeRender(); else if (view === "home") render();
+    if (first) maybeRender(); else if (view === "home" || view === "workout") render();
   }, err => { loaded.active = true; maybeRender(); });
   db.doc("config/settings").onSnapshot(snap => {
     if (snap.exists) settings = { ...DEFAULT_SETTINGS, ...snap.data() };
